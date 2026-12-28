@@ -1,9 +1,9 @@
 const fs = require('fs');
 const readline = require('readline');
+const { basename } = require('path');
 const { Readable } = require('stream');
 const { finished } = require('stream/promises');
 const childProcess = require('child_process');
-const axios = require('axios');
 const config = require('./config.json');
 
 async function login(account) {
@@ -85,8 +85,7 @@ async function downloadFile(session, unitId, savePath) {
     }
 }
 
-/*async function uploadFiles(session, unitId, filePaths) {
-    // Upload fails due to bug in Fetch API or built in FormData
+async function uploadFiles(session, unitId, filePaths) {
     const form = new FormData();
     form.set('api', 'SYNO.Foto.Upload.ConvertedFile');
     form.set('version', '3');
@@ -94,7 +93,10 @@ async function downloadFile(session, unitId, savePath) {
     form.set('unit_id', unitId);
     for(const name in filePaths) {
         const path = filePaths[name];
-        form.set(name, fs.createReadStream(path));
+        // Must be a Blob, the built-in FormData converts streams to the string "[object Object]".
+        // DSM responds with success even if a file is missing, so this would fail silently.
+        const file = await fs.openAsBlob(path, { type: path.endsWith('.mp4') ? 'video/mp4' : 'image/jpeg' });
+        form.set(name, file, basename(path));
     }
 
     let res = await fetch(session.url+'/webapi/entry.cgi', {
@@ -106,27 +108,7 @@ async function downloadFile(session, unitId, savePath) {
         body: form
     });
     res = await res.json();
-    console.log(res)
     if(!res.success) throw new Error(`Upload of file ${unitId} failed with error `+JSON.stringify(res.error));
-}*/
-async function uploadFiles(session, unitId, filePaths) {
-    const form = {
-        api: 'SYNO.Foto.Upload.ConvertedFile',
-        version: 3,
-        method: 'upload',
-        unit_id: unitId
-    };
-    for(const name in filePaths) {
-        const path = filePaths[name];
-        form[name] = fs.createReadStream(path);
-    }
-    const res = await axios.postForm(session.url+'/webapi/entry.cgi', form, {
-        headers: {
-            'X-Syno-Token': session.synoToken,
-            'Cookie': `did=${session.did}; id=${session.sid}`
-        }
-    });
-    if(!res.data.success) throw new Error(`Upload of file ${unitId} failed with error `+JSON.stringify(res.data.error));
 }
 
 async function setBroken(session, unitId) {

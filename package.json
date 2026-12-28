@@ -9,8 +9,5 @@
   },
   "keywords": [],
   "author": "1RandomDev",
-  "license": "GPL-3",
-  "dependencies": {
-    "axios": "^1.7.7"
-  }
+  "license": "GPL-3"
 }
