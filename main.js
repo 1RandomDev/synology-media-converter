@@ -77,7 +77,7 @@ async function login(account) {
         const otpCode = await readLine(`Account ${account.username} requires 2FA, please enter OTP code: `);
         if(otpCode === null) {
             throw new Error(`Account ${account.username} requires a 2FA code but there is no interactive terminal. `
-                +'Run the script once manually to enter it: docker exec -it <container> node /app/main.js');
+                +'Run the script once manually to enter it: docker exec -it <container> /app/run.sh');
         }
         res = await requestLogin(account, { otpCode: otpCode.trim() });
     }

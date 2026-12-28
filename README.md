@@ -52,7 +52,7 @@ Example config for 2 users on the same device:
 ### Two-factor authentication
 Accounts with 2FA enabled have to be authorized once by running the script manually and entering the OTP code:
 ```bash
-docker exec -it synology-media-converter node /app/main.js
+docker exec -it synology-media-converter /app/run.sh
 ```
 The device is then remembered in `sessions.json` inside the data directory, so make sure that `/data` is a named volume or a mounted folder, otherwise it is lost when the container is recreated.
 
@@ -64,6 +64,8 @@ The device is then remembered in `sessions.json` inside the data directory, so m
 | CRON_INTERVAL | Crontab interval that defines how often the script will be executed. [Crontab Generator](https://crontab.guru/) | `0 1 * * *` (Every day at 1am) |
 | SINGLE_RUN | Only run the script once instead of using cron. Auto restart of the container must be disabled. | false |
 | EXIT_ON_FAIL | Exit on conversion errors instead of permanently marking the affected file as broken. Usually only used for testing purposes. | false |
+| PUID | ID of the user that runs the script. The config file must be readable by this user, ownership of the data directory is adjusted automatically. If not set, the script runs as root. | |
+| PGID | ID of the group that runs the script, only used together with `PUID`. | Same as `PUID` |
 | DATA_DIR | Directory in which the session data is stored. Relative paths are resolved against the app directory. | `/data` in the container, otherwise `./data` |
 | USE_VAAPI | Enable hardware acceleration via VAAPI. For more info see [Hardware Acceleration](#hardware-acceleration). | false |
 
