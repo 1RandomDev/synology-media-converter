@@ -249,15 +249,23 @@ function readLine(prompt) {
                 fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
             }
             
+            const attemptedUnits = new Set();
             checkLoop: while(true) {
                 console.log('Checking if conversion is needed');
-                const conversionNeeded = await checkConversionNeeded(session);
+                const allNeeded = await checkConversionNeeded(session);
+                const conversionNeeded = allNeeded.filter(fileInfo => !attemptedUnits.has(fileInfo.unit_id));
                 if(conversionNeeded.length == 0) {
-                    console.log('Finished, no files for conversion left');
+                    if(allNeeded.length == 0) {
+                        console.log('Finished, no files for conversion left');
+                    } else {
+                        console.warn(`Finished, ${allNeeded.length} file(s) were not converted:`);
+                        for(const fileInfo of allNeeded) console.warn(`- "${fileInfo.filename}" (${fileInfo.unit_id})`);
+                    }
                     break;
                 }
                 
                 for(const fileInfo of conversionNeeded) {
+                    attemptedUnits.add(fileInfo.unit_id);
                     try {
                         console.log(`Converting file "${fileInfo.filename}" (${fileInfo.unit_id})`);
                         const srcPath = 'tmp/'+fileInfo.filename;
