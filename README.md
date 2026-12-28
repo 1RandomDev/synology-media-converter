@@ -8,14 +8,22 @@ Since DSM version 7.2.2 Synology has removed the ability to generate thumbnails,
 ## Installation
 
 **Container Manager:**\
-You can easily install the service via the [Container manager](https://www.synology.com/de-de/dsm/feature/container-manager) by importing the file `ContainerManager_synology-media-converter.json` in the GUI. By default the script expects there to be a volume called docker that contains the `synology-media-converter.json` config described in [Configuration](#configuration). You can edit the host volume path at the very bottom of the preset file before importing it.
+You can easily install the service via the [Container manager](https://www.synology.com/de-de/dsm/feature/container-manager) by importing the file `ContainerManager_synology-media-converter.json` in the GUI. Before importing, create the following folder layout in the shared folder `docker`:
+```
+docker/
+└── synology-media-converter/
+    ├── config.json    # Accounts, see "Configuration" below
+    └── data/          # Session data, initially empty
+```
+If you want to use a different location, edit the host volume paths at the very bottom of the preset file.
 
 **Docker CLI:**
 ```bash
 docker run -d --name=synology-media-converter \
     --network=host \
-    -v <config_file>:/app/config.json \
-    -e TZ=<timezone>
+    -v <config_file>:/app/config.json:ro \
+    -v synology-media-converter-data:/data \
+    -e TZ=<timezone> \
     -e CRON_INTERVAL="0 1 * * *" \
     -e USE_VAAPI=true \
     --device /dev/dri/renderD128 \
@@ -41,6 +49,13 @@ Example config for 2 users on the same device:
 }
 ```
 
+### Two-factor authentication
+Accounts with 2FA enabled have to be authorized once by running the script manually and entering the OTP code:
+```bash
+docker exec -it synology-media-converter node /app/main.js
+```
+The device is then remembered in `sessions.json` inside the data directory, so make sure that `/data` is a named volume or a mounted folder, otherwise it is lost when the container is recreated.
+
 ## Environment Variables
 
 | Variable | Description | Default |
@@ -49,6 +64,7 @@ Example config for 2 users on the same device:
 | CRON_INTERVAL | Crontab interval that defines how often the script will be executed. [Crontab Generator](https://crontab.guru/) | `0 1 * * *` (Every day at 1am) |
 | SINGLE_RUN | Only run the script once instead of using cron. Auto restart of the container must be disabled. | false |
 | EXIT_ON_FAIL | Exit on conversion errors instead of permanently marking the affected file as broken. Usually only used for testing purposes. | false |
+| DATA_DIR | Directory in which the session data is stored. Relative paths are resolved against the app directory. | `/data` in the container, otherwise `./data` |
 | USE_VAAPI | Enable hardware acceleration via VAAPI. For more info see [Hardware Acceleration](#hardware-acceleration). | false |
 
 ## Hardare Acceleration

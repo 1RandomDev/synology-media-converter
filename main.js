@@ -1,14 +1,47 @@
 const fs = require('fs');
 const readline = require('readline');
-const { basename } = require('path');
+const { basename, join, resolve } = require('path');
 const { Readable } = require('stream');
 const { finished } = require('stream/promises');
 const childProcess = require('child_process');
 const config = require('./config.json');
 
-async function login(account) {
-    const session = { url: account.url };
-    let res = await fetch(account.url+'/webapi/entry.cgi', {
+// Relative paths are resolved against the app directory because cron uses a different working directory
+const DATA_DIR = resolve(__dirname, process.env.DATA_DIR || 'data');
+const SESSIONS_FILE = join(DATA_DIR, 'sessions.json');
+const MAX_OTP_ATTEMPTS = 3;
+const AUTH_ERROR_OTP_REQUIRED = 403;
+const AUTH_ERROR_OTP_INVALID = 404;
+const SESSION_ERRORS = [106, 107, 119]; // Session timeout, interrupted by duplicate login, SID not found
+
+function getSessionKey(account) {
+    return `${account.username}@${account.url}`;
+}
+
+function loadSessions() {
+    try {
+        return JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
+    } catch(err) {
+        if(err.code != 'ENOENT') console.error(`Ignoring unreadable session file ${SESSIONS_FILE}:`, err.message);
+        return {};
+    }
+}
+
+function saveDeviceId(account, deviceId) {
+    try {
+        const sessions = loadSessions();
+        sessions[getSessionKey(account)] = { deviceId };
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        // Write to a separate file first so that a crash can't leave a truncated session file behind
+        fs.writeFileSync(SESSIONS_FILE+'.tmp', JSON.stringify(sessions, null, 4), { mode: 0o600 });
+        fs.renameSync(SESSIONS_FILE+'.tmp', SESSIONS_FILE);
+    } catch(err) {
+        console.error(`Saving session to ${SESSIONS_FILE} failed, accounts with 2FA will require a new code on the next run:`, err.message);
+    }
+}
+
+async function requestLogin(account, { deviceId = '', otpCode = '' }) {
+    const res = await fetch(account.url+'/webapi/entry.cgi', {
         method: 'POST',
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded'
@@ -21,36 +54,71 @@ async function login(account) {
             enable_device_token: 'yes',
             format: 'sid',
             device_name: 'SynologyMediaConverter',
-            device_id: account.deviceId || '',
+            device_id: deviceId,
             account: account.username,
             passwd: account.password,
-            otp_code: account.otpCode || ''
+            otp_code: otpCode
         })
     });
-    res = await res.json();
-    if(!res.success) {
-        if(res.error.code == 403) {
-            session.requireOtp = true;
-            return session;
-        } else {
-            throw new Error('Authentication failed with error '+JSON.stringify(res.error));
-        }
-    }
+    return await res.json();
+}
 
-    session.did = res.data.device_id;
-    session.sid = res.data.sid;
-    session.synoToken = res.data.synotoken;
-    return session;
+async function login(account) {
+    const savedDeviceId = loadSessions()[getSessionKey(account)]?.deviceId;
+    // Older versions stored the device ID in the config file
+    const deviceId = savedDeviceId || account.deviceId;
+
+    let res = await requestLogin(account, { deviceId });
+    if(res.error?.code == AUTH_ERROR_OTP_REQUIRED && deviceId) {
+        console.log(`Saved 2FA device of ${account.username} is no longer accepted`);
+    }
+    for(let attempt = 1; [AUTH_ERROR_OTP_REQUIRED, AUTH_ERROR_OTP_INVALID].includes(res.error?.code) && attempt <= MAX_OTP_ATTEMPTS; attempt++) {
+        if(attempt > 1) console.log('Invalid OTP code');
+        const otpCode = await readLine(`Account ${account.username} requires 2FA, please enter OTP code: `);
+        if(otpCode === null) {
+            throw new Error(`Account ${account.username} requires a 2FA code but there is no interactive terminal. `
+                +'Run the script once manually to enter it: docker exec -it <container> node /app/main.js');
+        }
+        res = await requestLogin(account, { otpCode: otpCode.trim() });
+    }
+    if(!res.success) throw new Error('Authentication failed with error '+JSON.stringify(res.error));
+
+    const newDeviceId = res.data.device_id || deviceId;
+    if(newDeviceId && newDeviceId != savedDeviceId) saveDeviceId(account, newDeviceId);
+
+    return {
+        account,
+        url: account.url,
+        did: newDeviceId,
+        sid: res.data.sid,
+        synoToken: res.data.synotoken
+    };
+}
+
+// Returns the parsed JSON response, or the raw response if a file was requested and DSM sent one
+async function apiRequest(session, { query, body, expectFile = false }) {
+    for(let retried = false; ; retried = true) {
+        const res = await fetch(session.url+'/webapi/entry.cgi'+(query ? '?'+new URLSearchParams(query) : ''), {
+            method: body ? 'POST' : 'GET',
+            headers: {
+                'X-Syno-Token': session.synoToken,
+                'Cookie': `did=${session.did}; id=${session.sid}`
+            },
+            body
+        });
+        if(expectFile && !res.headers.get('content-type')?.includes('json')) return res;
+
+        const json = await res.json();
+        if(json.success || retried || !SESSION_ERRORS.includes(json.error?.code)) return json;
+
+        // Sessions can time out while a long video is being converted
+        console.log('Session expired, logging in again');
+        Object.assign(session, await login(session.account));
+    }
 }
 
 async function checkConversionNeeded(session) {
-    let res = await fetch(session.url+'/webapi/entry.cgi', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'X-Syno-Token': session.synoToken,
-            'Cookie': `did=${session.did}; id=${session.sid}`
-        },
+    const res = await apiRequest(session, {
         body: new URLSearchParams({
             api: 'SYNO.Foto.Upload.ConvertedFile',
             version: 3,
@@ -59,30 +127,23 @@ async function checkConversionNeeded(session) {
             preset: 'windows'
         })
     });
-    res = await res.json();
     if(!res.success) throw new Error('Requesting conversion needed failed with error '+JSON.stringify(res.error));
     return res.data.list;
 }
 
 async function downloadFile(session, unitId, savePath) {
-    let res = await fetch(session.url+'/webapi/entry.cgi?'+new URLSearchParams({
-        api: 'SYNO.Foto.Download',
-        version: 1,
-        method: 'download',
-        unit_id: '['+unitId+']'
-    }), {
-        headers: {
-            'X-Syno-Token': session.synoToken,
-            'Cookie': `did=${session.did}; id=${session.sid}`
-        }
+    const res = await apiRequest(session, {
+        query: {
+            api: 'SYNO.Foto.Download',
+            version: 1,
+            method: 'download',
+            unit_id: '['+unitId+']'
+        },
+        expectFile: true
     });
-    if(res.headers.get("content-type").includes('json')) {
-        res = await res.json();
-        if(!res.success) throw new Error(`Download of file ${unitId} failed with error `+JSON.stringify(res.error));
-    } else {
-        const fileStream = fs.createWriteStream(savePath, { flags: 'w' });
-        await finished(Readable.fromWeb(res.body).pipe(fileStream));
-    }
+    if(!(res instanceof Response)) throw new Error(`Download of file ${unitId} failed with error `+JSON.stringify(res.error));
+    const fileStream = fs.createWriteStream(savePath, { flags: 'w' });
+    await finished(Readable.fromWeb(res.body).pipe(fileStream));
 }
 
 async function uploadFiles(session, unitId, filePaths) {
@@ -99,15 +160,7 @@ async function uploadFiles(session, unitId, filePaths) {
         form.set(name, file, basename(path));
     }
 
-    let res = await fetch(session.url+'/webapi/entry.cgi', {
-        method: 'POST',
-        headers: {
-            'X-Syno-Token': session.synoToken,
-            'Cookie': `did=${session.did}; id=${session.sid}`
-        },
-        body: form
-    });
-    res = await res.json();
+    const res = await apiRequest(session, { body: form });
     if(!res.success) throw new Error(`Upload of file ${unitId} failed with error `+JSON.stringify(res.error));
 }
 
@@ -116,19 +169,15 @@ async function setBroken(session, unitId) {
         throw new Error('Exit on broken file is enabled.');
     }
 
-    let res = await fetch(session.url+'/webapi/entry.cgi?'+new URLSearchParams({
-        api: 'SYNO.Foto.Upload.ConvertedFile',
-        version: 3,
-        method: 'set_broken',
-        id: '['+unitId+']',
-        type: '["photo","video"]' // TODO: only set affacted types broken
-    }), {
-        headers: {
-            'X-Syno-Token': session.synoToken,
-            'Cookie': `did=${session.did}; id=${session.sid}`
+    const res = await apiRequest(session, {
+        query: {
+            api: 'SYNO.Foto.Upload.ConvertedFile',
+            version: 3,
+            method: 'set_broken',
+            id: '['+unitId+']',
+            type: '["photo","video"]' // TODO: only set affacted types broken
         }
     });
-    res = await res.json();
     if(!res.success) throw new Error(`Marking file ${unitId} as broken failed with error `+JSON.stringify(res.error));
 }
 
@@ -216,6 +265,7 @@ async function cleanupFiles(filePaths) {
     }
 }
 
+// Resolves to null if the input ends before a line was entered, e.g. when started by cron
 function readLine(prompt) {
     return new Promise(resolve => {
         const rl = readline.createInterface({
@@ -223,9 +273,10 @@ function readLine(prompt) {
             output: process.stdout
         });
         rl.question(prompt, text => {
-            rl.close();
             resolve(text);
+            rl.close();
         });
+        rl.on('close', () => resolve(null));
     });
 }
 
@@ -235,20 +286,11 @@ function readLine(prompt) {
         fs.mkdirSync('tmp');
     }
 
-    try {
-        for(const account of config.accounts) {
+    for(const account of config.accounts) {
+        try {
             console.log(`Logging in as ${account.username} on ${account.url}`);
-            let session = await login(account);
-            if(session.requireOtp) {
-                account.otpCode = await readLine('Account requires 2FA, please enter OTP code: ');
-                session = await login(account);
-                delete account.otpCode;
-            }
-            if(!account.deviceId) {
-                account.deviceId = session.did;
-                fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
-            }
-            
+            const session = await login(account);
+
             const attemptedUnits = new Set();
             checkLoop: while(true) {
                 console.log('Checking if conversion is needed');
@@ -295,9 +337,10 @@ function readLine(prompt) {
                     }
                 }
             }
+        } catch(err) {
+            // Continue with the next account
+            console.error(err);
         }
-    } catch(err) {
-        console.error(err);
     }
 
     // Clean up left temp files

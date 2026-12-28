@@ -45,9 +45,15 @@
    "version" : 2,
    "volume_bindings" : [
       {
-         "host_volume_file" : "/docker/synology-media-converter.json",
+         "host_volume_file" : "/docker/synology-media-converter/config.json",
          "is_directory" : false,
          "mount_point" : "/app/config.json",
+         "type" : "ro"
+      },
+      {
+         "host_volume_file" : "/docker/synology-media-converter/data",
+         "is_directory" : true,
+         "mount_point" : "/data",
          "type" : "rw"
       }
    ],

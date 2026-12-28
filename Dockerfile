@@ -12,4 +12,7 @@ WORKDIR /app
 RUN npm install --omit=dev
 RUN chmod +x entrypoint.sh
 
+ENV DATA_DIR=/data
+VOLUME /data
+
 ENTRYPOINT ["/app/entrypoint.sh"]
